@@ -97,16 +97,22 @@ model GuessPointsAward {
   @@map("guess_points_award")
 }
 
+enum GuessPointsPurchaseStatus {
+  DEBITED
+  REFUNDED
+  INSUFFICIENT
+}
+
 model GuessPointsPurchase {
-  purchase_id   String   @id @db.Uuid
+  purchase_id   String                    @id @db.Uuid
   user_id       BigInt
-  user          User     @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user          User                      @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
   amount        BigInt
-  status        String   @db.VarChar(16)
+  status        GuessPointsPurchaseStatus
   balance_after BigInt
   total_after   BigInt
-  created_at    DateTime @default(now()) @db.Timestamptz(6)
-  updated_at    DateTime @default(now()) @db.Timestamptz(6)
+  created_at    DateTime                  @default(now()) @db.Timestamptz(6)
+  updated_at    DateTime                  @default(now()) @db.Timestamptz(6)
 
   @@index([user_id, created_at(sort: Desc)], map: "guess_points_purchase_user_created_idx")
   @@map("guess_points_purchase")
