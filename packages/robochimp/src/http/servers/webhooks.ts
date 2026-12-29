@@ -87,7 +87,7 @@ async function applyGuessAward(raw: string, body: GuessAwardBody) {
 	const points = BigInt(body.points);
 	const payloadHash = createHash('sha256').update(raw).digest('hex');
 	return roboChimpClient.$transaction(async tx => {
-		await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${body.event_id}, 0))`;
+		await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${body.event_id}, 0))::text`;
 		const existing = await tx.$queryRaw<
 			Array<{ user_id: bigint; points: bigint; payload_hash: string; balance_after: bigint; total_after: bigint }>
 		>`SELECT user_id, points, payload_hash, balance_after, total_after FROM guess_points_award WHERE event_id = ${body.event_id}::uuid`;
