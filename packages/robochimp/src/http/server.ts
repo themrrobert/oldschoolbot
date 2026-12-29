@@ -42,6 +42,7 @@ export async function startServer(port: number) {
 	app.route('/oauth', oauthHonoServer);
 	app.route('/discord', discordServer);
 	app.route('/webhooks', webhooksServer);
+	app.post('/pokeguess', c => webhooksServer.fetch(c.req.raw));
 	app.route('/user', userServer);
 
 	serve({ fetch: app.fetch, port });

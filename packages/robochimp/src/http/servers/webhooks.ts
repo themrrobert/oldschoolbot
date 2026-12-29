@@ -105,10 +105,13 @@ async function applyGuessAward(raw: string, body: GuessAwardBody) {
 		}
 
 		const updated = await tx.$queryRaw<GuessPointsRow[]>`
-			UPDATE public."user"
-			SET guess_points_balance = guess_points_balance + ${points},
-				guess_points_total = guess_points_total + ${points}
-			WHERE id = ${userID}
+			INSERT INTO public."user" AS robo_user (
+				id, bits, leagues_completed_tasks_ids, store_bitfield, guess_points_balance, guess_points_total
+			)
+			VALUES (${userID}, ARRAY[]::integer[], ARRAY[]::integer[], ARRAY[]::integer[], ${points}, ${points})
+			ON CONFLICT (id) DO UPDATE
+			SET guess_points_balance = robo_user.guess_points_balance + ${points},
+				guess_points_total = robo_user.guess_points_total + ${points}
 			RETURNING guess_points_balance, guess_points_total
 		`;
 		if (updated.length === 0) return { missingUser: true as const };
