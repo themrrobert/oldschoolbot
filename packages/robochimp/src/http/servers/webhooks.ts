@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, createPublicKey, timingSafeEqual, verify as verifySignature } from 'node:crypto';
 import { Hono } from 'hono';
 
 import { globalConfig } from '@/constants.js';
@@ -20,7 +20,182 @@ export const webhooksServer = new Hono<HonoServerGeneric>();
 const cyrPaymentSignatureHeader = 'x-cyr-payment-signature';
 const discordIDRegex = /^\d{17,20}$/;
 const sha256HexRegex = /^[a-f\d]{64}$/i;
+const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const decimalIDRegex = /^[1-9]\d{0,19}$/;
+const guessAwardPublicKey =
+	'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN57sMYTp7YS8FVJCZ0PuoGdRguv/mzqvzP4yf2AYX8z award-key@guess.cyr.lol';
+const guessAwardKeyPrefix = Buffer.from('302a300506032b6570032100', 'hex');
 type CyrPaymentPerk = { number: number; isCyr: boolean; isGift?: true };
+
+function parseOpenSshEd25519PublicKey(publicKey: string) {
+	const parts = publicKey.trim().split(/\s+/);
+	if (parts.length < 2 || parts[0] !== 'ssh-ed25519') throw new Error('Invalid public key');
+	const blob = Buffer.from(parts[1]!, 'base64');
+	let offset = 0;
+	const readString = () => {
+		if (offset + 4 > blob.length) throw new Error('Invalid public key');
+		const length = blob.readUInt32BE(offset);
+		offset += 4;
+		if (offset + length > blob.length) throw new Error('Invalid public key');
+		const value = blob.subarray(offset, offset + length);
+		offset += length;
+		return value;
+	};
+	if (readString().toString() !== 'ssh-ed25519') throw new Error('Invalid public key');
+	const rawKey = readString();
+	if (rawKey.length !== 32 || offset !== blob.length) throw new Error('Invalid public key');
+	return createPublicKey({ key: Buffer.concat([guessAwardKeyPrefix, rawKey]), format: 'der', type: 'spki' });
+}
+
+function verifyGuessAwardSignature(raw: string, timestamp: string | undefined, signature: string | undefined) {
+	if (!timestamp || !/^\d{10}$/.test(timestamp) || !signature) return false;
+	const sentAt = Number(timestamp);
+	if (Math.abs(Math.floor(Date.now() / 1000) - sentAt) > 300) return false;
+	let decodedSignature: Buffer;
+	try {
+		decodedSignature = Buffer.from(signature, 'base64');
+	} catch {
+		return false;
+	}
+	if (decodedSignature.length !== 64 || decodedSignature.toString('base64') !== signature) return false;
+	const message = `POKEGUESS-AWARD-V1\n${timestamp}\n${raw}`;
+	try {
+		return verifySignature(
+			null,
+			Buffer.from(message),
+			parseOpenSshEd25519PublicKey(guessAwardPublicKey),
+			decodedSignature
+		);
+	} catch {
+		return false;
+	}
+}
+
+type GuessPointsRow = { guess_points_balance: bigint; guess_points_total: bigint };
+type GuessAwardBody = {
+	event_id: string;
+	puzzle_id: string;
+	winner_id: string;
+	discord_id: string;
+	pokemon_id: number;
+	points: number;
+	testing: boolean;
+};
+
+async function applyGuessAward(raw: string, body: GuessAwardBody) {
+	const userID = BigInt(body.discord_id);
+	const points = BigInt(body.points);
+	const payloadHash = createHash('sha256').update(raw).digest('hex');
+	return roboChimpClient.$transaction(async tx => {
+		await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${body.event_id}, 0))`;
+		const existing = await tx.$queryRaw<
+			Array<{ user_id: bigint; points: bigint; payload_hash: string; balance_after: bigint; total_after: bigint }>
+		>`SELECT user_id, points, payload_hash, balance_after, total_after FROM guess_points_award WHERE event_id = ${body.event_id}::uuid`;
+		if (existing.length > 0) {
+			const receipt = existing[0]!;
+			if (receipt.user_id !== userID || receipt.points !== points || receipt.payload_hash !== payloadHash) {
+				return { conflict: true as const };
+			}
+			return {
+				conflict: false as const,
+				duplicate: true,
+				balance: receipt.balance_after,
+				total: receipt.total_after
+			};
+		}
+
+		const updated = await tx.$queryRaw<GuessPointsRow[]>`
+			UPDATE public."user"
+			SET guess_points_balance = guess_points_balance + ${points},
+				guess_points_total = guess_points_total + ${points}
+			WHERE id = ${userID}
+			RETURNING guess_points_balance, guess_points_total
+		`;
+		if (updated.length === 0) return { missingUser: true as const };
+		const receipt = updated[0]!;
+		await tx.$executeRaw`
+			INSERT INTO guess_points_award (event_id, user_id, points, payload_hash, balance_after, total_after)
+			VALUES (${body.event_id}::uuid, ${userID}, ${points}, ${payloadHash}, ${receipt.guess_points_balance}, ${receipt.guess_points_total})
+		`;
+		return {
+			conflict: false as const,
+			duplicate: false,
+			balance: receipt.guess_points_balance,
+			total: receipt.guess_points_total
+		};
+	});
+}
+
+webhooksServer.post('/pokeguess', async c => {
+	if (!/^application\/json(?:\s*;|$)/i.test(c.req.header('content-type') ?? '')) {
+		return httpErr.BAD_REQUEST({ message: 'Expected application/json' });
+	}
+	const raw = await c.req.text();
+	if (raw.length === 0 || Buffer.byteLength(raw, 'utf8') > 8192) {
+		return httpErr.BAD_REQUEST({ message: 'Invalid body size' });
+	}
+	if (!verifyGuessAwardSignature(raw, c.req.header('x-pokeguess-timestamp'), c.req.header('x-pokeguess-signature'))) {
+		return httpErr.UNAUTHORIZED({ message: 'Invalid or expired signature' });
+	}
+
+	let body: GuessAwardBody;
+	try {
+		body = JSON.parse(raw) as GuessAwardBody;
+	} catch {
+		return httpErr.BAD_REQUEST({ message: 'Invalid JSON body' });
+	}
+	const expectedKeys = ['discord_id', 'event_id', 'points', 'pokemon_id', 'puzzle_id', 'testing', 'winner_id'];
+	if (
+		!body ||
+		typeof body !== 'object' ||
+		Object.keys(body).sort().join(',') !== expectedKeys.join(',') ||
+		!uuidRegex.test(body.event_id) ||
+		!decimalIDRegex.test(body.puzzle_id) ||
+		!decimalIDRegex.test(body.winner_id) ||
+		!discordIDRegex.test(body.discord_id) ||
+		!Number.isSafeInteger(body.pokemon_id) ||
+		body.pokemon_id < 1 ||
+		!Number.isSafeInteger(body.points) ||
+		body.points < 1 ||
+		body.points > 1_000_000 ||
+		typeof body.testing !== 'boolean'
+	) {
+		return httpErr.BAD_REQUEST({ message: 'Invalid Pokeguess award fields' });
+	}
+
+	if (body.testing) {
+		const rows = await roboChimpClient.$queryRaw<GuessPointsRow[]>`
+			SELECT guess_points_balance, guess_points_total FROM public."user" WHERE id = ${BigInt(body.discord_id)}
+		`;
+		if (rows.length === 0) return httpErr.NOT_FOUND({ message: 'Robochimp user not found' });
+		return c.json({
+			success: true,
+			dry_run: true,
+			event_id: body.event_id,
+			new_points: body.points,
+			guess_points_balance: (rows[0]!.guess_points_balance + BigInt(body.points)).toString(),
+			guess_points_total: (rows[0]!.guess_points_total + BigInt(body.points)).toString()
+		});
+	}
+
+	try {
+		const result = await applyGuessAward(raw, body);
+		if ('missingUser' in result) return httpErr.NOT_FOUND({ message: 'Robochimp user not found' });
+		if (result.conflict) return c.json({ success: false, error: 'EVENT_ID_CONFLICT' }, 409);
+		return c.json({
+			success: true,
+			applied: !result.duplicate,
+			duplicate: result.duplicate,
+			event_id: body.event_id,
+			new_points: body.points,
+			guess_points_balance: result.balance.toString(),
+			guess_points_total: result.total.toString()
+		});
+	} catch (error) {
+		console.error('Pokeguess award failed', error);
+		return c.json({ success: false, error: 'AWARD_FAILED' }, 500);
+	}
+});
 
 function verifyCyrPaymentSignature(raw: string, signature: string | undefined) {
 	const secret = globalConfig.cyrPaymentWebhookSecret;

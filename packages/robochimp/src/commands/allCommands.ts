@@ -1,5 +1,6 @@
 import { blacklistCommand } from '@/commands/blacklist.js';
 import { chimpCommand } from '@/commands/chimp.js';
+import { extraCommand } from '@/commands/extra.js';
 import { linkCommand } from '@/commands/link.js';
 import { perksCommand } from '@/commands/perksCommand.js';
 import { pingableRolesCommand } from '@/commands/pingableroles.js';
@@ -14,6 +15,7 @@ export const allCommands: AnyCommand[] = [
 	tagCommand,
 	perksCommand,
 	chimpCommand,
+	extraCommand,
 	triviaCommand,
 	linkCommand
 ];
